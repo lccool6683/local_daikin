@@ -3,6 +3,8 @@ import requests
 from requests.exceptions import RequestException
 from homeassistant.components.climate import ClimateEntity, ClimateEntityFeature
 from homeassistant.components.climate.const import (
+    ATTR_HVAC_MODE,
+    HVACAction,
     HVACMode,
     SWING_OFF,
     SWING_BOTH,
@@ -117,6 +119,14 @@ HVAC_TO_TEMP_HEX = {
     HVACMode.COOL : "p_02",
     HVACMode.HEAT : "p_03",
     HVACMode.AUTO : "p_1D"
+}
+
+HVAC_MODE_TO_ACTION = {
+    HVACMode.OFF: HVACAction.OFF,
+    HVACMode.COOL: HVACAction.COOLING,
+    HVACMode.HEAT: HVACAction.HEATING,
+    HVACMode.DRY: HVACAction.DRYING,
+    HVACMode.FAN_ONLY: HVACAction.FAN,
 }
 
 
@@ -237,7 +247,8 @@ class DaikinRequest:
                 index = get_existing_index(pn, entry)
                 if index == -1:
                     entry.append({"pn": pn, "pch": []})
-                entry = entry[-1]['pch']
+                    index = -1
+                entry = entry[index]['pch']
             entry.append(attribute.format())
         return payload
 
@@ -368,23 +379,25 @@ class LocalDaikin(ClimateEntity):
         return self._available
 
     def set_hvac_mode(self, hvac_mode):
-        _LOGGER.info("Set Hvac mode to " + str(hvac_mode))
+        _LOGGER.info("Set Hvac mode to %s", hvac_mode)
 
         if hvac_mode == HVACMode.OFF:
             self.turn_off()
-        else:
-            new_mode = REVERSE_MODE_MAP.get(hvac_mode)
-            if new_mode is None:
-                raise Exception(f"Unknown hvac mode {hvac_mode}")
-            attribute = DaikinAttribute("p_01", new_mode, ["e_1002", "e_3001"], "/dsiot/edge/adr_0100.dgc_status")
+            return
 
-            # Optimistic update
-            self._hvac_mode = hvac_mode
+        new_mode = REVERSE_MODE_MAP.get(hvac_mode)
+        if new_mode is None:
+            raise Exception(f"Unknown hvac mode {hvac_mode}")
 
-            # Potentially add the turn on attribute here, unsure.
-            self._update_state(True)
-            self._send_attribute(DaikinRequest([attribute]).serialize())
-            self._user_takeover()
+        mode_attr = DaikinAttribute(
+            "p_01", new_mode, ["e_1002", "e_3001"], "/dsiot/edge/adr_0100.dgc_status"
+        )
+        power_attr = DaikinAttribute(
+            "p_01", "01", ["e_1002", "e_A002"], "/dsiot/edge/adr_0100.dgc_status"
+        )
+        self._send_attribute(DaikinRequest([mode_attr, power_attr]).serialize())
+        self._hvac_mode = HVACMode(hvac_mode)
+        self._user_takeover()
 
 
     async def initialize_unique_id(self, hass):
@@ -416,9 +429,24 @@ class LocalDaikin(ClimateEntity):
         return self._name
 
     @property
-    def hvac_mode(self):
+    def hvac_mode(self) -> HVACMode:
         """Return current operation."""
-        return self._hvac_mode.value
+        return self._hvac_mode
+
+    @property
+    def hvac_action(self) -> HVACAction:
+        """Return the current running hvac operation."""
+        if self._hvac_mode == HVACMode.AUTO:
+            if (
+                self._current_temperature is not None
+                and self._target_temperature is not None
+            ):
+                if self._current_temperature > self._target_temperature:
+                    return HVACAction.COOLING
+                if self._current_temperature < self._target_temperature:
+                    return HVACAction.HEATING
+            return HVACAction.IDLE
+        return HVAC_MODE_TO_ACTION.get(self._hvac_mode, HVACAction.IDLE)
 
     @property
     def fan_mode(self):
@@ -438,8 +466,8 @@ class LocalDaikin(ClimateEntity):
         return self._attr_swing_modes
 
     @property
-    def hvac_modes(self):
-        return [mode.value for mode in self._attr_hvac_modes]
+    def hvac_modes(self) -> list[HVACMode]:
+        return list(self._attr_hvac_modes)
 
     @property
     def should_poll(self):
@@ -760,7 +788,7 @@ class LocalDaikin(ClimateEntity):
 
 
     @property
-    def temperature_unit(self):
+    def native_temperature_unit(self):
         """Return the unit of measurement."""
         return UnitOfTemperature.CELSIUS
 
@@ -777,7 +805,7 @@ class LocalDaikin(ClimateEntity):
         return self._min_temp
 
     @property
-    def target_temperature(self):
+    def native_target_temperature(self):
         """Return the temperature we try to reach.
 
         Always return a value so the thermostat card shows the dial even when
@@ -794,8 +822,14 @@ class LocalDaikin(ClimateEntity):
         return 0.5
 
     @property
-    def current_temperature(self):
+    def native_current_temperature(self):
         return self._current_temperature
+
+    if not hasattr(ClimateEntity, "native_temperature_unit"):
+        # Compatibility shim for HA < 2026.11 before native_* climate properties.
+        temperature_unit = native_temperature_unit
+        target_temperature = native_target_temperature
+        current_temperature = native_current_temperature
 
     @property
     def extra_state_attributes(self):
@@ -809,7 +843,7 @@ class LocalDaikin(ClimateEntity):
 
     @property
     def unique_id(self):
-        return self._mac
+        return self._mac or self._attr_unique_id
 
     @staticmethod
     def find_value_by_pn(data:dict, fr: str, *keys):
@@ -883,29 +917,37 @@ class LocalDaikin(ClimateEntity):
         return temp / divisor
 
 
-    def set_temperature(self, temperature: float, **kwargs):
-        _LOGGER.info("Temp change to " + str(temperature) + " requested.")
-        attr_name = HVAC_TO_TEMP_HEX.get(self.hvac_mode)
-        if attr_name is None:
-            _LOGGER.error(f"Cannot set temperature in {self.hvac_mode} mode.")
+    def set_temperature(self, temperature: float | None = None, **kwargs):
+        if (hvac_mode := kwargs.get(ATTR_HVAC_MODE)) is not None:
+            self.set_hvac_mode(hvac_mode)
+            if self._hvac_mode == HVACMode.OFF:
+                return
+
+        if temperature is None:
             return
 
-        self._target_temperature = temperature  # optimistic
-        temperature_hex = format(int(temperature * 2), '02x') 
+        _LOGGER.info("Temp change to %s requested.", temperature)
+        attr_name = HVAC_TO_TEMP_HEX.get(self._hvac_mode)
+        if attr_name is None:
+            _LOGGER.warning("Cannot set temperature in %s mode.", self._hvac_mode.value)
+            return
+
+        temperature_hex = format(int(temperature * 2), '02x')
         temp_attr = DaikinAttribute(attr_name, temperature_hex, ["e_1002", "e_3001"], "/dsiot/edge/adr_0100.dgc_status")
         self._send_attribute(DaikinRequest([temp_attr]).serialize())
+        self._target_temperature = temperature  # optimistic
         self._user_takeover()
 
     def _send_attribute(self, request: dict) -> None:
         """Send a command to the Daikin unit. Does NOT poll for updated state afterwards
         (optimistic updates handle the UI; next poll cycle confirms)."""
-        _LOGGER.info(request)
+        _LOGGER.debug("Daikin %s request: %s", self._ip, request)
         try:
             response = requests.post(self.url, json=request, timeout=REQUEST_TIMEOUT).json()
         except RequestException as err:
             _LOGGER.error("Daikin %s: failed to send command: %s", self._ip, err)
             raise
-        _LOGGER.info(response)
+        _LOGGER.debug("Daikin %s response: %s", self._ip, response)
         # One response per target resource; every one must be accepted.
         rscs = [r.get('rsc') for r in response['responses']]
         if not rscs or any(rsc != 2004 for rsc in rscs):

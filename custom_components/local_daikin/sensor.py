@@ -105,7 +105,7 @@ class DaikinIndoorTempSensor(BaseDaikinSensor):
         self._attr_native_unit_of_measurement = UnitOfTemperature.CELSIUS
 
     def _read_state(self, entity):
-        self._state = entity.current_temperature
+        self._state = entity.native_current_temperature
 
 
 class DaikinRuntimeTodaySensor(BaseDaikinSensor):
@@ -123,7 +123,7 @@ class DaikinTargetTempSensor(BaseDaikinSensor):
         self._attr_native_unit_of_measurement = UnitOfTemperature.CELSIUS
 
     def _read_state(self, entity):
-        self._state = entity.target_temperature
+        self._state = entity.native_target_temperature
 
 
 class DaikinPostOffDryingEndSensor(BaseDaikinSensor):
